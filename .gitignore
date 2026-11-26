@@ -1,0 +1,32 @@
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+backend/src/generated/
+
+# Environment & secrets - never commit
+.env
+.env.*
+!.env.example
+!.env.production.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+secrets/
+
+# Local runtime data
+data/
+storage/
+backend/storage/
+backend/.test-storage/
+
+# Tooling
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.log
+playwright-report/
+test-results/
+e2e/screenshots/
+e2e/test-results/

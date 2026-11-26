@@ -1,0 +1,13 @@
+{
+  "name": "fflinks-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Browser end-to-end tests against a running FFlinks stack",
+  "scripts": {
+    "test": "playwright test",
+    "install-browsers": "playwright install chromium"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  }
+}

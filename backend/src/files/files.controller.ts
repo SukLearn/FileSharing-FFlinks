@@ -1,0 +1,192 @@
+import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
+import type { Response } from 'express';
+import { z } from 'zod';
+import { AuthGuard } from '../auth/guards';
+import { Errors } from '../common/api-error';
+import type { AppRequest, AuthUser } from '../common/request';
+import { ClientIp, CurrentUser } from '../common/request';
+import { ZodPipe } from '../common/zod.pipe';
+import { GuestAccessService } from '../shares/guest-access.service';
+import { SharesService } from '../shares/shares.service';
+import { retentionSchema, visibilitySchema } from '../uploads/upload.schemas';
+import { DownloadService } from './download.service';
+import { presentFile } from './file.presenter';
+import { FilesService } from './files.service';
+
+const sortSchema = z.enum(['newest', 'oldest', 'largest', 'smallest', 'name', 'expiring']).default('newest');
+const pageSchema = z.coerce.number().int().min(1).max(10_000).default(1);
+
+const publicListQuery = z.object({
+  sort: sortSchema,
+  type: z.enum(['all', 'image', 'video', 'audio', 'document', 'archive', 'other']).default('all'),
+  page: pageSchema,
+});
+
+const myFilesQuery = z.object({
+  scope: z.enum(['active', 'history']).default('active'),
+  sort: sortSchema,
+  visibility: z.enum(['all', 'public', 'private']).default('all'),
+  page: pageSchema,
+});
+
+const updateFileSchema = z
+  .object({
+    description: z.string().max(2000).nullable().optional(),
+    visibility: visibilitySchema.optional(),
+    retention: retentionSchema.optional(),
+    sharingEnabled: z.boolean().optional(),
+  })
+  .strict();
+
+const createShareSchema = z.object({ type: z.enum(['LINK', 'PASSWORD']) });
+const unlockSchema = z.object({ code: z.string().max(32) });
+const redeemSchema = z.object({ token: z.string().max(128) });
+
+@Controller()
+export class FilesController {
+  constructor(
+    private readonly files: FilesService,
+    private readonly downloads: DownloadService,
+    private readonly shares: SharesService,
+    private readonly guest: GuestAccessService,
+  ) {}
+
+  /** Public listing: only public, available, non-expired files. */
+  @Get('files')
+  publicList(@Query(new ZodPipe(publicListQuery)) q: z.infer<typeof publicListQuery>) {
+    return this.files.publicListing(q.sort, q.type, q.page);
+  }
+
+  @Get('files/:publicId')
+  async metadata(
+    @Param('publicId') publicId: string,
+    @CurrentUser() user: AuthUser | null,
+    @ClientIp() ip: string,
+    @Req() req: AppRequest,
+  ) {
+    const { file, access } = await this.files.lookup(publicId, user, ip, this.guest.read(req));
+    return presentFile(file, access);
+  }
+
+  @Get('files/:publicId/download')
+  async download(
+    @Param('publicId') publicId: string,
+    @CurrentUser() user: AuthUser | null,
+    @ClientIp() ip: string,
+    @Req() req: AppRequest,
+    @Res() res: Response,
+  ): Promise<void> {
+    const { file, access } = await this.files.lookup(publicId, user, ip, this.guest.read(req));
+    if (!access.canDownload) {
+      if (access.canManage) throw Errors.conflict('FILE_UNAVAILABLE', 'This file is not available for download.');
+      throw Errors.notFound();
+    }
+    await this.downloads.stream(req, res, file, user);
+  }
+
+  @Patch('files/:publicId')
+  @UseGuards(AuthGuard)
+  update(
+    @Param('publicId') publicId: string,
+    @Body(new ZodPipe(updateFileSchema)) body: z.infer<typeof updateFileSchema>,
+    @CurrentUser() user: AuthUser,
+    @ClientIp() ip: string,
+  ) {
+    return this.files.updateSettings(publicId, user, ip, body);
+  }
+
+  @Delete('files/:publicId')
+  @UseGuards(AuthGuard)
+  @HttpCode(204)
+  async remove(@Param('publicId') publicId: string, @CurrentUser() user: AuthUser, @ClientIp() ip: string) {
+    await this.files.delete(publicId, user, ip);
+  }
+
+  // --- Sharing ---------------------------------------------------------------
+
+  @Get('files/:publicId/shares')
+  @UseGuards(AuthGuard)
+  listShares(@Param('publicId') publicId: string, @CurrentUser() user: AuthUser, @ClientIp() ip: string) {
+    return this.shares.list(publicId, user, ip);
+  }
+
+  @Post('files/:publicId/shares')
+  @UseGuards(AuthGuard)
+  @HttpCode(201)
+  createShare(
+    @Param('publicId') publicId: string,
+    @Body(new ZodPipe(createShareSchema)) body: z.infer<typeof createShareSchema>,
+    @CurrentUser() user: AuthUser,
+    @ClientIp() ip: string,
+  ) {
+    return this.shares.create(publicId, body.type, user, ip);
+  }
+
+  /** Per-file code entry. Guest codes work without an account. */
+  @Post('files/:publicId/unlock')
+  @HttpCode(200)
+  unlock(
+    @Param('publicId') publicId: string,
+    @Body(new ZodPipe(unlockSchema)) body: z.infer<typeof unlockSchema>,
+    @CurrentUser() user: AuthUser | null,
+    @ClientIp() ip: string,
+    @Req() req: AppRequest,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return this.shares.unlockWithCode(publicId, body.code, user, ip, req, res);
+  }
+
+  /** Code-only retrieval for codes generated by anonymous uploads. */
+  @Post('access/code')
+  @HttpCode(200)
+  redeemCode(
+    @Body(new ZodPipe(unlockSchema)) body: z.infer<typeof unlockSchema>,
+    @CurrentUser() user: AuthUser | null,
+    @ClientIp() ip: string,
+    @Req() req: AppRequest,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return this.shares.redeemCode(body.code, user, ip, req, res);
+  }
+
+  /** Share links. Guest links work without an account; others need sign-in. */
+  @Post('shares/redeem')
+  @HttpCode(200)
+  redeem(
+    @Body(new ZodPipe(redeemSchema)) body: z.infer<typeof redeemSchema>,
+    @CurrentUser() user: AuthUser | null,
+    @ClientIp() ip: string,
+    @Req() req: AppRequest,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return this.shares.redeemLink(body.token, user, ip, req, res);
+  }
+
+  @Delete('shares/:shareId')
+  @UseGuards(AuthGuard)
+  @HttpCode(204)
+  async revokeShare(@Param('shareId') shareId: string, @CurrentUser() user: AuthUser, @ClientIp() ip: string) {
+    await this.shares.revokeShare(shareId, user, ip);
+  }
+
+  @Delete('grants/:grantId')
+  @UseGuards(AuthGuard)
+  @HttpCode(204)
+  async revokeGrant(@Param('grantId') grantId: string, @CurrentUser() user: AuthUser, @ClientIp() ip: string) {
+    await this.shares.revokeGrant(grantId, user, ip);
+  }
+
+  // --- Personal views ----------------------------------------------------------
+
+  @Get('me/files')
+  @UseGuards(AuthGuard)
+  myFiles(@Query(new ZodPipe(myFilesQuery)) q: z.infer<typeof myFilesQuery>, @CurrentUser() user: AuthUser) {
+    return this.files.myFiles(user, q.scope, q.sort, q.visibility, q.page);
+  }
+
+  @Get('me/shared')
+  @UseGuards(AuthGuard)
+  sharedWithMe(@CurrentUser() user: AuthUser) {
+    return this.files.sharedWithMe(user);
+  }
+}

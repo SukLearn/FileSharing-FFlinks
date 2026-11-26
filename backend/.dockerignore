@@ -1,0 +1,10 @@
+node_modules
+dist
+storage
+coverage
+test
+.env
+.env.*
+src/generated
+**/*.spec.ts
+*.log

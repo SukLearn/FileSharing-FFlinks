@@ -1,0 +1,131 @@
+# =============================================================================
+# FFlinks - PRODUCTION stack for the Proxmox LXC "docker-services" (10.10.20.110)
+#
+# PostgreSQL is NOT part of this stack: it runs on the separate LXC "db"
+# (10.10.20.111). See server.md for the complete deployment procedure.
+#
+#   sudo ./scripts/prod-init-secrets.sh          # once: secrets/ + storage dir
+#   cp .env.production.example .env.production   # then edit it
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+#   # optional HTTPS with an internal CA:
+#   docker compose -f docker-compose.prod.yml --env-file .env.production --profile https up -d
+# =============================================================================
+name: fflinks
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  backend:
+    build:
+      context: ./backend
+    image: fflinks-backend:${FFLINKS_VERSION:-latest}
+    restart: unless-stopped
+    <<: *hardening
+    env_file: ${FFLINKS_ENV_FILE:-.env.production}
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      STORAGE_ROOT: /data/storage
+      TRUST_PROXY: "1" # exactly one hop: the frontend nginx
+      RUN_MIGRATIONS: "true"
+      DATABASE_URL_FILE: /run/secrets/fflinks_database_url
+      ENCRYPTION_KEYS_FILE: /run/secrets/fflinks_encryption_keys
+      APP_SECRET_FILE: /run/secrets/fflinks_app_secret
+    secrets:
+      - fflinks_database_url
+      - fflinks_encryption_keys
+      - fflinks_app_secret
+    volumes:
+      # Persistent encrypted storage, outside the container filesystem.
+      # Must be owned by uid/gid 1000 with mode 700 (see server.md).
+      - ${FFLINKS_STORAGE_DIR:-/srv/fflinks/storage}:/data/storage
+    tmpfs:
+      - /tmp:size=64m
+    expose:
+      - "3000"
+    networks: [fflinks]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
+
+  frontend:
+    build:
+      context: ./frontend
+    image: fflinks-frontend:${FFLINKS_VERSION:-latest}
+    restart: unless-stopped
+    <<: *hardening
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_BIND:-0.0.0.0}:${FRONTEND_PORT:-8080}:8080"
+    tmpfs:
+      - /tmp:size=32m
+    networks: [fflinks]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  # Optional HTTPS termination with Caddy (profile "https").
+  https:
+    image: caddy:2.10-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on: [frontend]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      FFLINKS_HOSTNAME: ${FFLINKS_HOSTNAME:-10.10.20.110}
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      fflinks:
+        ipv4_address: 172.31.250.10 # trusted by nginx real-ip.conf
+
+  # Optional malware scanning (profile "clamav"); set CLAMAV_ENABLED=true.
+  clamav:
+    image: clamav/clamav:1.4
+    profiles: ["clamav"]
+    restart: unless-stopped
+    volumes:
+      - clamav-db:/var/lib/clamav
+      - ./docker/clamav/clamd.conf:/etc/clamav/clamd.conf:ro
+    expose:
+      - "3310"
+    networks: [fflinks]
+
+networks:
+  fflinks:
+    ipam:
+      config:
+        - subnet: ${FFLINKS_SUBNET:-172.31.250.0/24}
+
+secrets:
+  fflinks_database_url:
+    file: ./secrets/database_url
+  fflinks_encryption_keys:
+    file: ./secrets/encryption_keys
+  fflinks_app_secret:
+    file: ./secrets/app_secret
+
+volumes:
+  caddy-data:
+  caddy-config:
+  clamav-db:

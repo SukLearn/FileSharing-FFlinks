@@ -1,0 +1,29 @@
+# Optional HTTPS front for FFlinks (docker-compose.prod.yml, profile "https").
+# "tls internal" issues certificates from Caddy's own local CA, which works
+# for LAN IP addresses. Clients must trust the root certificate (server.md).
+# With a real domain name, remove "tls internal" to use Let's Encrypt.
+{
+	admin off
+}
+
+{$FFLINKS_HOSTNAME} {
+	tls internal
+
+	request_body {
+		max_size 16MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	reverse_proxy frontend:8080 {
+		# Stream uploads/downloads without buffering.
+		flush_interval -1
+		transport http {
+			read_timeout 10m
+			write_timeout 10m
+		}
+	}
+}

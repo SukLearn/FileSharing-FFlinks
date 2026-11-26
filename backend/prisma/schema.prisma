@@ -1,0 +1,440 @@
+// FFlinks database schema.
+//
+// Conventions:
+// - All timestamps are stored as `timestamptz` (UTC).
+// - Primary keys are random UUIDv4 values; they are never used as public
+//   identifiers. Files are addressed publicly through `File.publicId`, a
+//   separate high-entropy random token.
+// - Binary file contents are NEVER stored here. Encrypted blobs live on the
+//   filesystem and are referenced through `EncryptedBlob.id` (storage id).
+// - Sharing credentials (link tokens, access codes) are stored only as hashes.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  BANNED
+}
+
+enum Visibility {
+  PUBLIC
+  PRIVATE
+}
+
+enum RetentionPolicy {
+  FOREVER
+  HOUR_1
+  DAY_1
+  WEEK_1
+}
+
+/// Explicit ownership. A null uploader never implies broad access.
+enum Ownership {
+  USER
+  ANONYMOUS
+  ADMIN
+}
+
+enum FileStatus {
+  PENDING_SCAN
+  AVAILABLE
+  QUARANTINED
+  EXPIRED
+  DELETED
+}
+
+enum UploadKind {
+  NEW_FILE
+  REPLACEMENT
+}
+
+enum UploadStatus {
+  UPLOADING
+  FINALIZING
+  COMPLETED
+  FAILED
+  CANCELLED
+  EXPIRED
+  REJECTED
+}
+
+enum ReservationStatus {
+  ACTIVE
+  COMMITTED
+  RELEASED
+}
+
+enum ShareType {
+  LINK
+  PASSWORD
+}
+
+enum AuditResult {
+  SUCCESS
+  FAILURE
+}
+
+model User {
+  id                String     @id @default(uuid()) @db.Uuid
+  /// Lowercase, unique, shown publicly as the uploader display name.
+  username          String     @unique @db.VarChar(32)
+  /// Lowercase, unique, never exposed publicly.
+  email             String     @unique @db.VarChar(254)
+  passwordHash      String
+  role              Role       @default(USER)
+  status            UserStatus @default(ACTIVE)
+  bannedAt          DateTime?  @db.Timestamptz(3)
+  createdAt         DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime   @updatedAt @db.Timestamptz(3)
+  lastLoginAt       DateTime?  @db.Timestamptz(3)
+  passwordChangedAt DateTime?  @db.Timestamptz(3)
+
+  sessions       Session[]
+  limits         UserLimit?
+  files          File[]               @relation("FileUploader")
+  grants         ShareGrant[]
+  uploadSessions UploadSession[]
+  reservations   StorageReservation[]
+  sharesCreated  FileShare[]          @relation("ShareCreator")
+
+  @@index([status])
+  @@index([role])
+}
+
+/// Server-side session. The cookie carries a random token; only its
+/// SHA-256 hash is stored.
+model Session {
+  id         String   @id @default(uuid()) @db.Uuid
+  tokenHash  String   @unique @db.VarChar(64)
+  userId     String   @db.Uuid
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  lastSeenAt DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt  DateTime @db.Timestamptz(3)
+  ip         String?  @db.VarChar(64)
+  userAgent  String?  @db.VarChar(256)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+/// Per-user overrides. NULL values fall back to ApplicationSettings defaults.
+/// The global per-file limit and global quota always apply on top.
+model UserLimit {
+  userId            String            @id @db.Uuid
+  user              User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  maxFileSizeBytes  BigInt?
+  maxStorageBytes   BigInt?
+  maxFileCount      Int?
+  uploadsAllowed    Boolean           @default(true)
+  allowedRetentions RetentionPolicy[] @default([FOREVER, HOUR_1, DAY_1, WEEK_1])
+  updatedAt         DateTime          @updatedAt @db.Timestamptz(3)
+}
+
+model File {
+  id               String          @id @default(uuid()) @db.Uuid
+  /// Public, unguessable identifier used in URLs (~131 bits of entropy).
+  publicId         String          @unique @db.VarChar(32)
+  /// Currently active encrypted blob. NULL once the binary has been purged.
+  blobId           String?         @unique @db.VarChar(64)
+  blob             EncryptedBlob?  @relation(fields: [blobId], references: [id], onDelete: SetNull)
+  /// Sanitised original filename (display only, never used as a path).
+  originalFilename String          @db.VarChar(255)
+  /// Server-detected MIME type of the ORIGINAL upload (preserved on replacement).
+  mimeType         String          @db.VarChar(127)
+  /// Original extension, untrusted, informational only.
+  extension        String?         @db.VarChar(32)
+  /// Actual size in bytes of the CURRENT binary (updated on replacement).
+  sizeBytes        BigInt
+  /// SHA-256 of the current plaintext binary.
+  sha256           String          @db.VarChar(64)
+  description      String?         @db.VarChar(500)
+  visibility       Visibility
+  ownership        Ownership
+  uploaderId       String?         @db.Uuid
+  uploader         User?           @relation("FileUploader", fields: [uploaderId], references: [id], onDelete: SetNull)
+  /// Snapshot of the uploader display name ("Anonymous" for anonymous uploads).
+  uploaderDisplay  String          @db.VarChar(32)
+  retention        RetentionPolicy
+  /// NULL means "until manually deleted".
+  expiresAt        DateTime?       @db.Timestamptz(3)
+  status           FileStatus
+  scanResult       String?         @db.VarChar(255)
+  scannedAt        DateTime?       @db.Timestamptz(3)
+  sharingEnabled   Boolean         @default(false)
+  downloadCount    Int             @default(0)
+  /// Successful upload completion time (expiration countdown start).
+  uploadedAt       DateTime        @db.Timestamptz(3)
+  updatedAt        DateTime        @updatedAt @db.Timestamptz(3)
+  deletedAt        DateTime?       @db.Timestamptz(3)
+  /// Set once the encrypted binary and its key material were removed.
+  purgedAt         DateTime?       @db.Timestamptz(3)
+  replacementCount Int             @default(0)
+  lastReplacedAt   DateTime?       @db.Timestamptz(3)
+
+  shares       FileShare[]
+  grants       ShareGrant[]
+  replacements FileReplacement[]
+  downloads    DownloadEvent[]
+  replacementUploads UploadSession[] @relation("ReplacementTarget")
+
+  @@index([status, visibility, uploadedAt])
+  @@index([uploaderId, status])
+  @@index([expiresAt])
+  @@index([purgedAt])
+}
+
+/// Encrypted binary on disk + its wrapped (KEK-protected) data key.
+/// The plaintext DEK is never stored anywhere.
+model EncryptedBlob {
+  /// Storage identifier (random hex). The on-disk path is derived from it.
+  id            String    @id @db.VarChar(64)
+  algorithm     String    @db.VarChar(64)
+  kekVersion    Int
+  /// nonce(12) || AES-256-GCM(KEK, DEK)(32) || tag(16)
+  wrappedDek    Bytes
+  segmentSize   Int
+  plaintextSize BigInt
+  encryptedSize BigInt
+  sha256        String?   @db.VarChar(64)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  committedAt   DateTime? @db.Timestamptz(3)
+  /// Set when a blob is superseded (replacement) and awaits deletion.
+  retiredAt     DateTime? @db.Timestamptz(3)
+
+  file          File?
+  uploadSession UploadSession?
+
+  @@index([retiredAt])
+}
+
+model UploadSession {
+  id                 String           @id @default(uuid()) @db.Uuid
+  /// SHA-256 of the per-session upload secret returned once at init.
+  secretHash         String           @db.VarChar(64)
+  kind               UploadKind
+  status             UploadStatus
+  /// Authenticated initiator (owner for NEW_FILE, admin for REPLACEMENT).
+  userId             String?          @db.Uuid
+  user               User?            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  isAnonymous        Boolean
+  targetFileId       String?          @db.Uuid
+  targetFile         File?            @relation("ReplacementTarget", fields: [targetFileId], references: [id], onDelete: Cascade)
+  blobId             String?          @unique @db.VarChar(64)
+  blob               EncryptedBlob?   @relation(fields: [blobId], references: [id], onDelete: SetNull)
+  originalFilename   String           @db.VarChar(255)
+  extension          String?          @db.VarChar(32)
+  declaredSize       BigInt
+  chunkSize          Int
+  totalChunks        Int
+  receivedBytes      BigInt           @default(0)
+  detectedMime       String?          @db.VarChar(127)
+  visibility         Visibility?
+  retention          RetentionPolicy?
+  description        String?          @db.VarChar(500)
+  /// Pre-generated share credential hashes for anonymous private uploads.
+  anonLinkTokenHash  String?          @db.VarChar(64)
+  anonAccessCodeHash String?
+  /// HMAC lookup key of the anonymous access code (code-only retrieval).
+  anonAccessCodeLookup String?        @db.VarChar(64)
+  clientIp           String?          @db.VarChar(64)
+  failureReason      String?          @db.VarChar(255)
+  resultFileId       String?          @db.Uuid
+  createdAt          DateTime         @default(now()) @db.Timestamptz(3)
+  lastActivityAt     DateTime         @default(now()) @db.Timestamptz(3)
+  expiresAt          DateTime         @db.Timestamptz(3)
+  finalizeStartedAt  DateTime?        @db.Timestamptz(3)
+  finalizeAttempts   Int              @default(0)
+  completedAt        DateTime?        @db.Timestamptz(3)
+
+  chunks      UploadChunk[]
+  reservation StorageReservation?
+
+  @@index([status, lastActivityAt])
+  @@index([userId, status])
+  @@index([clientIp, status])
+}
+
+model UploadChunk {
+  sessionId  String        @db.Uuid
+  session    UploadSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  index      Int
+  plainSize  Int
+  sha256     String        @db.VarChar(64)
+  receivedAt DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@id([sessionId, index])
+}
+
+/// Capacity held for an in-progress upload. Quota checks always include
+/// ACTIVE reservations, so concurrent uploads cannot oversubscribe storage.
+model StorageReservation {
+  id          String            @id @default(uuid()) @db.Uuid
+  sessionId   String?           @unique @db.Uuid
+  session     UploadSession?    @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  /// The account whose per-user quota this reservation counts against.
+  userId      String?           @db.Uuid
+  user        User?             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Counts against the anonymous storage pool.
+  isAnonymous Boolean
+  bytes       BigInt
+  status      ReservationStatus
+  createdAt   DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime          @updatedAt @db.Timestamptz(3)
+  releasedAt  DateTime?         @db.Timestamptz(3)
+
+  @@index([status])
+  @@index([userId, status])
+}
+
+model FileShare {
+  id           String       @id @default(uuid()) @db.Uuid
+  fileId       String       @db.Uuid
+  file         File         @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  type         ShareType
+  /// SHA-256 of the link token (LINK shares).
+  tokenHash    String?      @unique @db.VarChar(64)
+  /// First characters of the token so the owner can tell links apart.
+  tokenHint    String?      @db.VarChar(8)
+  /// Argon2id hash (peppered) of the six-character access code.
+  passwordHash String?
+  createdById  String?      @db.Uuid
+  createdBy    User?        @relation("ShareCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt    DateTime     @default(now()) @db.Timestamptz(3)
+  revokedAt    DateTime?    @db.Timestamptz(3)
+  revokedById  String?      @db.Uuid
+  lastUsedAt   DateTime?    @db.Timestamptz(3)
+  useCount     Int          @default(0)
+  /// Created by an anonymous upload: usable WITHOUT an account (guest access).
+  guestAccess  Boolean      @default(false)
+  /// HMAC (APP_SECRET) of a guest access code, so the code alone finds the
+  /// file. Only set for guest PASSWORD shares; cleared when the file is purged.
+  codeLookup   String?      @unique @db.VarChar(64)
+
+  grants ShareGrant[]
+
+  @@index([fileId])
+}
+
+/// An authenticated recipient who redeemed a share credential.
+model ShareGrant {
+  id        String    @id @default(uuid()) @db.Uuid
+  shareId   String    @db.Uuid
+  share     FileShare @relation(fields: [shareId], references: [id], onDelete: Cascade)
+  fileId    String    @db.Uuid
+  file      File      @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  userId    String    @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+  revokedAt DateTime? @db.Timestamptz(3)
+
+  @@unique([shareId, userId])
+  @@index([userId])
+  @@index([fileId, userId])
+}
+
+model FileReplacement {
+  id                String   @id @default(uuid()) @db.Uuid
+  fileId            String   @db.Uuid
+  file              File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  adminId           String?  @db.Uuid
+  adminUsername     String   @db.VarChar(32)
+  previousBlobId    String   @db.VarChar(64)
+  newBlobId         String   @db.VarChar(64)
+  previousSizeBytes BigInt
+  newSizeBytes      BigInt
+  previousSha256    String   @db.VarChar(64)
+  newSha256         String   @db.VarChar(64)
+  newDetectedMime   String   @db.VarChar(127)
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([fileId, createdAt])
+}
+
+/// Append-only (enforced by a database trigger, see migration).
+model AdminAuditLog {
+  id            String      @id @default(uuid()) @db.Uuid
+  adminId       String?     @db.Uuid
+  adminUsername String      @db.VarChar(32)
+  action        String      @db.VarChar(64)
+  targetType    String      @db.VarChar(32)
+  targetId      String?     @db.VarChar(64)
+  before        Json?
+  after         Json?
+  result        AuditResult
+  detail        String?     @db.VarChar(500)
+  createdAt     DateTime    @default(now()) @db.Timestamptz(3)
+
+  @@index([createdAt])
+  @@index([action, createdAt])
+}
+
+model SecurityEvent {
+  id        String   @id @default(uuid()) @db.Uuid
+  type      String   @db.VarChar(64)
+  severity  String   @db.VarChar(16)
+  ip        String?  @db.VarChar(64)
+  userId    String?  @db.Uuid
+  /// Redacted subject (e.g. token fingerprint), never a full credential.
+  subject   String?  @db.VarChar(128)
+  detail    Json?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([createdAt])
+  @@index([type, createdAt])
+}
+
+/// Singleton row (id = 1) with administrator-managed settings.
+model ApplicationSettings {
+  id                          Int      @id @default(1)
+  registrationEnabled         Boolean  @default(true)
+  anonymousUploadsEnabled     Boolean  @default(true)
+  publicListingEnabled        Boolean  @default(true)
+  anonymousMaxFileSizeBytes   BigInt
+  anonymousTotalStorageBytes  BigInt
+  defaultUserMaxFileSizeBytes BigInt?
+  defaultUserMaxStorageBytes  BigInt?
+  defaultUserMaxFileCount     Int?
+  updatedAt                   DateTime @updatedAt @db.Timestamptz(3)
+  updatedById                 String?  @db.Uuid
+}
+
+model DownloadEvent {
+  id        String   @id @default(uuid()) @db.Uuid
+  fileId    String   @db.Uuid
+  file      File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  userId    String?  @db.Uuid
+  ip        String?  @db.VarChar(64)
+  bytesSent BigInt
+  ranged    Boolean  @default(false)
+  completed Boolean
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([fileId, createdAt])
+  @@index([createdAt])
+}
+
+/// Shared, persistent rate-limit state (works across backend instances).
+model RateLimitBucket {
+  key          String    @id @db.VarChar(160)
+  hits         Int
+  windowStart  DateTime  @db.Timestamptz(3)
+  blockedUntil DateTime? @db.Timestamptz(3)
+  strikes      Int       @default(0)
+  updatedAt    DateTime  @db.Timestamptz(3)
+
+  @@index([updatedAt])
+}

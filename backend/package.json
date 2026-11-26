@@ -1,0 +1,59 @@
+{
+  "name": "fflinks-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "FFlinks backend API: encrypted, quota-controlled file sharing",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "prisma:generate": "prisma generate",
+    "prisma:migrate:dev": "prisma migrate dev",
+    "prisma:migrate:deploy": "prisma migrate deploy",
+    "build": "prisma generate && tsc -p tsconfig.build.json",
+    "start": "node dist/src/main.js",
+    "start:dev": "nest start --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "jest --config jest.config.js --runInBand",
+    "test:unit": "jest --config jest.config.js --selectProjects unit",
+    "test:e2e": "jest --config jest.config.js --runInBand --selectProjects e2e",
+    "admin:create": "node dist/scripts/create-admin.js",
+    "keys:generate": "node -e \"console.log(require('crypto').randomBytes(32).toString('base64'))\"",
+    "keys:rewrap": "node dist/scripts/rewrap-keys.js"
+  },
+  "dependencies": {
+    "@nestjs/common": "11.2.12",
+    "@nestjs/core": "11.2.12",
+    "@nestjs/platform-express": "11.2.12",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "argon2": "0.45.2",
+    "cookie-parser": "1.4.7",
+    "dotenv": "18.0.10",
+    "express": "5.2.1",
+    "helmet": "8.3.0",
+    "pg": "8.23.1",
+    "prisma": "7.10.1",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2",
+    "zod": "4.6.7"
+  },
+  "overrides": {
+    "effect": "3.22.5"
+  },
+  "devDependencies": {
+    "@nestjs/cli": "11.0.24",
+    "@nestjs/testing": "11.2.12",
+    "@types/cookie-parser": "1.4.10",
+    "@types/express": "5.0.6",
+    "@types/jest": "30.0.0",
+    "@types/node": "22.20.7",
+    "@types/pg": "8.23.1",
+    "@types/supertest": "7.2.1",
+    "jest": "30.5.2",
+    "supertest": "7.3.2",
+    "ts-jest": "29.4.15",
+    "typescript": "5.9.3"
+  }
+}
