@@ -108,7 +108,7 @@ Create the role and database:
 
 ```bash
 sudo -u postgres psql <<'SQL'
-CREATE ROLE fflinks LOGIN PASSWORD 'CHANGE-ME-long-random-password';
+CREATE ROLE fflinks LOGIN PASSWORD 'MMFuc2d^YbrKW5f7';
 CREATE DATABASE fflinks OWNER fflinks;
 REVOKE ALL ON DATABASE fflinks FROM PUBLIC;
 SQL
@@ -128,37 +128,7 @@ Allow only the application host — `/etc/postgresql/17/main/pg_hba.conf` (appen
 host    fflinks    fflinks    10.10.20.110/32    scram-sha-256
 ```
 
-```bash
-systemctl restart postgresql
-```
-
-**Optional TLS between the LXCs** (recommended when the network isn't fully trusted): Debian's PostgreSQL ships a self-signed snakeoil certificate (`ssl = on`). Change the rule to `hostssl` and append `&sslmode=no-verify` (encryption without certificate verification) to the connection URL, or install a certificate from your own CA and use `sslmode=verify-full&sslrootcert=/run/secrets/...`.
-
-The application database user owns its database. The backend runs `prisma migrate deploy` at start-up (§13), so it needs DDL rights on that database only.
-
-## 5. Docker on the `docker-services` LXC
-
-```bash
-apt update && apt install -y ca-certificates curl git
-install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
-  > /etc/apt/sources.list.d/docker.list
-apt update && apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-systemctl enable --now docker
-docker run --rm hello-world
-```
-
-Put the application in `/opt/fflinks`:
-
-```bash
-git clone <your repository URL> /opt/fflinks      # or copy the project directory
-cd /opt/fflinks
-```
-
-The repository's `.gitattributes` keeps shell scripts and configs with LF line endings even when the project was edited on Windows.
-
-## 6. Storage and persistent volumes
+## 5. Storage and persistent volumes
 
 - Encrypted blobs live in `FFLINKS_STORAGE_DIR` (default `/srv/fflinks/storage`), bind-mounted into the backend at `/data/storage`. Inside: `files/` (finalised blobs), `tmp/` (encrypted chunks of in-progress uploads), `orphaned/` (reconciliation quarantine).
 - The directory must belong to uid/gid **1000** (the `node` user in the image) with mode `700`; `scripts/prod-init-secrets.sh` sets this.

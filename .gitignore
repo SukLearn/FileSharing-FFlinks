@@ -16,9 +16,9 @@ backend/.env.*
 secrets/
 
 # Local runtime data
-data/
-storage/
-backend/storage/
+#data/
+#storage/
+#backend/storage/
 backend/.test-storage/
 
 # Tooling
